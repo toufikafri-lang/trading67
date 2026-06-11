@@ -1,0 +1,114 @@
+//@version=5
+strategy("ASEAN Session Breakout - USDJPY", overlay=true, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_order, commission_value=0)
+
+// ─── PARAMÈTRES ───────────────────────────────────────────────────────────────
+session_start_h = input.int(21, "Session start (heure)", minval=0, maxval=23)
+session_end_h   = input.int(7,  "Session end (heure)",   minval=0, maxval=23)
+expire_h        = input.int(21, "Expiration ordres (heure)", minval=0, maxval=23)
+
+// ─── DÉTECTION DE LA SESSION ASEAN ───────────────────────────────────────────
+in_asian_session(h) =>
+    // session 21h → 7h (traverse minuit)
+    h >= session_start_h or h < session_end_h
+
+bar_hour = hour(time, "UTC")
+
+is_in_session  = in_asian_session(bar_hour)
+is_session_end = bar_hour == session_end_h and not in_asian_session(hour(time[1], "UTC"))
+
+// ─── CALCUL DU BLOC (HIGH/LOW DE LA SESSION) ─────────────────────────────────
+var float session_high = na
+var float session_low  = na
+var bool  bloc_ready   = false
+
+// Accumulation des bougies dans la session
+if is_in_session
+    session_high := na(session_high) ? high : math.max(session_high, high)
+    session_low  := na(session_low)  ? low  : math.min(session_low, low)
+    bloc_ready   := false
+
+// À la fin de la session → bloc prêt
+if is_session_end
+    bloc_ready := true
+
+// ─── VARIABLES D'ÉTAT DES ORDRES ─────────────────────────────────────────────
+var float bloc_high    = na
+var float bloc_low     = na
+var float bloc_size    = na
+var bool  orders_open  = false
+var int   day_orders   = 0  // pour éviter les doublons
+
+// Ouverture des ordres au démarrage du jour (après la session)
+if bloc_ready and not orders_open and dayofweek != dayofweek.saturday
+    bloc_high   := session_high
+    bloc_low    := session_low
+    bloc_size   := session_high - session_low
+
+    if bloc_size > 0
+        // BUY stop au HIGH, SL au LOW
+        strategy.entry("BUY",  strategy.long,  stop=bloc_high, comment="B@" + str.tostring(math.round(bloc_high, 3)))
+        // SELL stop au LOW, SL au HIGH
+        strategy.entry("SELL", strategy.short, stop=bloc_low,  comment="S@" + str.tostring(math.round(bloc_low, 3)))
+
+        // Stop loss initial
+        strategy.exit("BUY_SL",  from_entry="BUY",  stop=bloc_low)
+        strategy.exit("SELL_SL", from_entry="SELL", stop=bloc_high)
+
+        orders_open  := true
+        // Réinitialiser pour la prochaine session
+        session_high := na
+        session_low  := na
+        bloc_ready   := false
+
+// ─── EXPIRATION À 21H SI NON EXÉCUTÉ ─────────────────────────────────────────
+is_expire_time = bar_hour == expire_h and orders_open
+
+if is_expire_time
+    // Annuler les ordres non exécutés
+    if strategy.position_size == 0
+        strategy.cancel("BUY")
+        strategy.cancel("SELL")
+    orders_open := false
+
+// ─── TRAILING STOP PAR PALIERS ────────────────────────────────────────────────
+// Paliers : atteint 2.5x → SL à 2x | atteint 3.5x → SL à 2.5x | atteint 4.5x → SL à 3.5x ...
+if strategy.position_size > 0 and not na(bloc_high) and not na(bloc_size)
+    entry_price = bloc_high
+    dist = high - entry_price  // distance depuis l'entrée
+
+    new_sl = strategy.position_avg_price - bloc_size  // SL par défaut (initial)
+
+    if   dist >= 4.5 * bloc_size
+        new_sl := entry_price + 3.5 * bloc_size
+    else if dist >= 3.5 * bloc_size
+        new_sl := entry_price + 2.5 * bloc_size
+    else if dist >= 2.5 * bloc_size
+        new_sl := entry_price + 2.0 * bloc_size
+
+    if new_sl > (entry_price - bloc_size)
+        strategy.exit("BUY_TSL", from_entry="BUY", stop=new_sl)
+
+if strategy.position_size < 0 and not na(bloc_low) and not na(bloc_size)
+    entry_price = bloc_low
+    dist = entry_price - low  // distance depuis l'entrée
+
+    new_sl = strategy.position_avg_price + bloc_size  // SL par défaut (initial)
+
+    if   dist >= 4.5 * bloc_size
+        new_sl := entry_price - 3.5 * bloc_size
+    else if dist >= 3.5 * bloc_size
+        new_sl := entry_price - 2.5 * bloc_size
+    else if dist >= 2.5 * bloc_size
+        new_sl := entry_price - 2.0 * bloc_size
+
+    if new_sl < (entry_price + bloc_size)
+        strategy.exit("SELL_TSL", from_entry="SELL", stop=new_sl)
+
+// ─── AFFICHAGE VISUEL ────────────────────────────────────────────────────────
+// Ligne HIGH du bloc
+plot(orders_open ? bloc_high : na, "Bloc HIGH", color=color.new(color.green, 0), style=plot.style_linebr, linewidth=2)
+// Ligne LOW du bloc
+plot(orders_open ? bloc_low  : na, "Bloc LOW",  color=color.new(color.red, 0),   style=plot.style_linebr, linewidth=2)
+
+// Zone du bloc colorée
+bgcolor(is_in_session ? color.new(color.blue, 92) : na, title="Session ASEAN")
